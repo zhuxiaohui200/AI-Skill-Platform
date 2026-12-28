@@ -32,8 +32,17 @@ def _chat_completion(
                 headers={"Authorization": f"Bearer {api_key}"},
                 json={
                     "model": model,
-                    "messages": [{"role": "user", "content": prompt}],
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": "直接用中文给出最终答案，不要输出思考过程、步骤说明或英文解释。",
+                        },
+                        {"role": "user", "content": prompt},
+                    ],
                     "temperature": temperature,
+                    # 推理模型会先写 thinking；默认上限过小会导致 content 为空
+                    "max_tokens": 4096,
+                    "reasoning": {"exclude": True, "effort": "none"},
                 },
             )
             if resp.status_code in {429, 500, 502, 503, 504}:
@@ -49,8 +58,14 @@ def _chat_completion(
             choices = data.get("choices") or []
             if not choices:
                 raise RuntimeError(f"no choices in response: {str(data)[:200]}")
-            raw = choices[0].get("message", {}).get("content")
+            msg = choices[0].get("message") or {}
+            raw = msg.get("content")
             text = ("" if raw is None else str(raw)).strip()
+            if not text or text.lower() == "none":
+                # 少数网关把最终答案放在 reasoning 里
+                reasoning = str(msg.get("reasoning") or "").strip()
+                if reasoning and _cjk_ratio(reasoning) >= 0.12:
+                    text = reasoning
             if not text or text.lower() == "none":
                 raise RuntimeError("empty model content")
             return text
@@ -262,7 +277,7 @@ def summarize_article_body(
             "若正文为英文或其它语言，请先理解再翻译为中文总结。"
             "概括核心事实、进展意义与行业影响。只依据正文，不要编造正文未出现的公司名、数字或结论。"
             "总结必须完整收尾，句末不要使用省略号。\n\n"
-            f"标题：{title}\n来源：{source_name}\n\n正文：\n{body}"
+            f"标题：{title}\n来源：{source_name}\n\n正文：\n{body[:3500]}"
         )
         text = _chat_completion(
             base_url=base_url,
@@ -376,19 +391,7 @@ def enrich_snippets(
                 logger.warning("snippet[%s] skip AI (%s): no LLM credentials", i + 1, reason)
                 continue
 
-            text, how = _ai_read_one(
-                article,
-                base_url=base_url,
-                api_key=api_key,
-                model=model,
-                http=client,
-            )
-            if text:
-                logger.info("snippet[%s] %s via %s", i + 1, reason, how)
-                result[i] = article.model_copy(update={"snippet": text})
-                continue
-
-            logger.warning("snippet[%s] AI read failed (%s): %s", i + 1, reason, how)
+            # 英文摘要优先直接翻译，避免长正文把推理模型额度耗尽
             if current and reason == "english":
                 try:
                     text3 = translate_snippet_to_chinese(
@@ -404,6 +407,20 @@ def enrich_snippets(
                         continue
                 except Exception:
                     logger.exception("snippet[%s] snippet translate failed", i + 1)
+
+            text, how = _ai_read_one(
+                article,
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                http=client,
+            )
+            if text:
+                logger.info("snippet[%s] %s via %s", i + 1, reason, how)
+                result[i] = article.model_copy(update={"snippet": text})
+                continue
+
+            logger.warning("snippet[%s] AI read failed (%s): %s", i + 1, reason, how)
 
             try:
                 snippets = generate_snippets(
@@ -428,6 +445,10 @@ def enrich_snippets(
             if not text:
                 text = _fallback_snippet(article)
                 logger.warning("snippet[%s] using fallback placeholder", idx)
+            elif _cjk_ratio(text) < 0.12:
+                # LLM 失败时不要把英文原文推到群里
+                text = _fallback_snippet(article)
+                logger.warning("snippet[%s] English snippet replaced with Chinese fallback", idx)
             elif _looks_truncated(text):
                 text = re.sub(r"(…|\.{2,}|……)\s*$", "", text).rstrip("，,;；")
                 if text and not text.endswith(("。", "！", "？", ".", "!", "?")):
