@@ -14,7 +14,10 @@ _MAX_CHARS = 6000
 
 
 def _clean_soup(soup: BeautifulSoup) -> None:
-    for tag in soup(["script", "style", "noscript", "iframe", "svg", "nav", "footer", "header"]):
+    # Discourse 等站点会把正文放在 noscript 里给爬虫；直接删掉会只剩导语
+    for tag in soup(["noscript"]):
+        tag.unwrap()
+    for tag in soup(["script", "style", "iframe", "svg", "nav", "footer", "header"]):
         tag.decompose()
 
 
@@ -30,6 +33,9 @@ def extract_main_text(html: str) -> str:
         ".post-content",
         ".entry-content",
         "#article_content",
+        ".cooked",
+        ".topic-body",
+        ".post",
         ".content",
         "main",
     ):

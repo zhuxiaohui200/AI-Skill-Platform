@@ -34,15 +34,65 @@ def _flatten_content(raw: Any) -> str:
     return str(raw).strip()
 
 
+_THINKING_MARKERS = (
+    "here's a thinking process",
+    "thinking process",
+    "用户希望我",
+    "让我仔细",
+    "让我再读",
+    "让我再次",
+    "让我思考",
+    "让我统计",
+    "首先，我需要",
+    "我需要阅读",
+    "字数检查",
+    "我为您提供以下",
+    "用户要求“",
+    "不要编造正文",
+    "正文被截断",
+)
+
+
+def _looks_like_thinking(text: str) -> bool:
+    s = (text or "").strip()
+    if not s:
+        return False
+    lower = s.lower()
+    hits = sum(1 for marker in _THINKING_MARKERS if marker in lower or marker in s)
+    if hits >= 1 and (
+        "让我" in s
+        or "用户希望" in s
+        or "thinking" in lower
+        or "首先，我需要" in s
+        or "字数" in s
+    ):
+        return True
+    if hits >= 2:
+        return True
+    # 正常摘要不会写成超长推理稿
+    if len(s) > 700 and _cjk_count(s) > 320:
+        return True
+    return False
+
+
+def _strip_model_preamble(text: str) -> str:
+    s = (text or "").strip()
+    s = re.sub(r"^```(?:\w+)?\s*", "", s)
+    s = re.sub(r"\s*```$", "", s).strip()
+    s = re.sub(
+        r"^(?:作为资讯编辑[，,]?)?(?:我为您提供以下)?(?:智能阅读总结|AI阅读总结)[:：]\s*",
+        "",
+        s,
+    )
+    s = re.sub(r"^AI阅读[:：]\s*", "", s)
+    return s.strip()
+
+
 def _message_answer(msg: dict[str, Any]) -> str:
-    text = _flatten_content(msg.get("content"))
-    if text and text.lower() != "none":
+    # 只采用最终 content。reasoning 里是思考过程，不能发到群里。
+    text = _strip_model_preamble(_flatten_content(msg.get("content")))
+    if text and text.lower() != "none" and not _looks_like_thinking(text):
         return text
-    # 少数网关把最终答案放在 reasoning 里
-    for key in ("reasoning", "reasoning_content"):
-        alt = _flatten_content(msg.get(key))
-        if alt and _cjk_ratio(alt) >= 0.12:
-            return alt
     return ""
 
 
@@ -58,12 +108,12 @@ def _chat_completion(
 ) -> str:
     url = base_url.rstrip("/") + "/chat/completions"
     last_exc: Exception | None = None
-    # 推理参数偶发导致 content 为空；失败后换一种请求体再试
+    # 始终排除 reasoning，避免把思考过程写进卡片
     payload_variants: list[dict[str, Any]] = [
         {"reasoning": {"exclude": True, "effort": "none"}},
-        {},
-        {"reasoning": {"exclude": False}},
-        {},
+        {"reasoning": {"exclude": True}},
+        {"reasoning": {"exclude": True, "effort": "none"}},
+        {"reasoning": {"exclude": True}},
     ]
     for attempt in range(1, retries + 1):
         try:
@@ -103,6 +153,8 @@ def _chat_completion(
             text = _message_answer(msg)
             if not text or text.lower() == "none":
                 raise RuntimeError("empty model content")
+            if _looks_like_thinking(text):
+                raise RuntimeError("model returned thinking process")
             return text
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
@@ -189,7 +241,9 @@ def build_insight(
 
 def _cleanup_insight(text: str) -> str:
     cleaned = (text or "").strip()
-    cleaned = re.sub(r"^今日[\u4e00-\u9fff]{0,8}看点[:：]\s*", "", cleaned)
+    cleaned = re.sub(r"^[【\[]?今日[\u4e00-\u9fff]{0,8}看点[】\]]?[:：]?\s*", "", cleaned)
+    if _looks_like_thinking(cleaned):
+        raise ValueError("insight looks like thinking process")
     # 去掉模型偶发夹带的英文收尾
     cleaned = re.sub(r"[，,;；]?\s*overall[，,：:].*$", "", cleaned, flags=re.I).strip()
     return cleaned
@@ -240,6 +294,10 @@ def _needs_chinese_snippet(article: Article) -> bool:
     if _cjk_ratio(current) < 0.12:
         return True
     if _cjk_count(current) < _MIN_SUMMARY_CJK:
+        return True
+    if _looks_like_thinking(current):
+        return True
+    if re.search(r"Read full topic|1 post\s*-\s*1 participant|https?://\S+", current, flags=re.I):
         return True
     return False
 
@@ -303,6 +361,8 @@ def _usable_chinese_summary(text: str) -> bool:
     s = (text or "").strip()
     if not s or _FALLBACK_MARK in s:
         return False
+    if _looks_like_thinking(s):
+        return False
     if _looks_truncated(s):
         return False
     if _cjk_ratio(s) < 0.25:
@@ -311,12 +371,11 @@ def _usable_chinese_summary(text: str) -> bool:
 
 
 def _normalize_ai_read(text: str) -> str:
-    text = text.strip()
+    text = _strip_model_preamble(text)
     if not text or text.lower() == "none":
         raise ValueError("empty ai read text")
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:\w+)?\s*", "", text)
-        text = re.sub(r"\s*```$", "", text).strip()
+    if _looks_like_thinking(text):
+        raise ValueError("ai read looks like thinking process")
     if not text.startswith("AI阅读"):
         text = f"AI阅读：{text}"
     text = re.sub(r"(…|\.{2,}|……)\s*$", "", text).rstrip("，,;；") + "。"
@@ -523,7 +582,13 @@ def enrich_snippets(
             if _usable_chinese_summary(text):
                 filled.append(article.model_copy(update={"snippet": text}))
                 continue
-            if original and _cjk_ratio(original) >= 0.12 and _cjk_count(original) >= 20:
+            if (
+                original
+                and _cjk_ratio(original) >= 0.12
+                and _cjk_count(original) >= 20
+                and not _looks_like_thinking(original)
+                and not re.search(r"Read full topic|https?://\S+", original, flags=re.I)
+            ):
                 text = original
                 logger.warning("snippet[%s] kept original Chinese summary after AI miss", idx)
             elif not text:
