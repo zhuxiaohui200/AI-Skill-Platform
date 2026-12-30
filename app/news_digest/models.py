@@ -16,6 +16,8 @@ class Article(BaseModel):
     source_home_url: str | None = None
     importance_score: float | None = None
     topics: list[str] = Field(default_factory=list)
+    # 技术情报分栏：physical_ai / ue；行业资讯为空
+    section: str = ""
 
 
 class DigestPayload(BaseModel):
@@ -59,6 +61,9 @@ class DigestConfig(BaseModel):
     min_score: float = 40.0
     # 同一飞书群内，已推送文章在此窗口内不再入选（默认 7 天）
     suppress_hours: int = 168
+    # 技术情报分栏条数
+    tech_physical_ai_items: int = 5
+    tech_ue_items: int = 5
 
     def lookback_for(self, channel: Literal["news", "tech"]) -> int:
         if channel == "news":

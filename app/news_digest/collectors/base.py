@@ -87,6 +87,7 @@ def get_collector(source_id: str) -> Collector:
         unreal_engine.Level80UECollector.source_id: unreal_engine.Level80UECollector(),
         unreal_engine.CGChannelUECollector.source_id: unreal_engine.CGChannelUECollector(),
         unreal_engine.UnrealForumsCollector.source_id: unreal_engine.UnrealForumsCollector(),
+        unreal_engine.OfficialUECollector.source_id: unreal_engine.OfficialUECollector(),
     }
     if source_id not in mapping:
         raise KeyError(f"unknown source_id: {source_id}")

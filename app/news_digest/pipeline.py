@@ -7,13 +7,25 @@ from urllib.parse import urlparse, urlunparse
 from app.news_digest.llm import build_insight
 from app.news_digest.models import Article
 
+UE_SOURCE_IDS = frozenset({"ue_80lv", "ue_cgchannel", "ue_forums", "ue_official"})
+
 __all__ = [
+    "UE_SOURCE_IDS",
+    "article_tech_section",
     "normalize_url",
     "filter_by_lookback",
     "dedupe_articles",
     "select_articles",
+    "select_tech_sections",
     "build_insight",
 ]
+
+
+def article_tech_section(article: Article) -> str:
+    """技术情报分栏：UE 源进虚幻引擎栏，其余进物理 AI 栏。"""
+    if article.source_id in UE_SOURCE_IDS:
+        return "ue"
+    return "physical_ai"
 
 
 def normalize_url(url: str) -> str:
@@ -176,6 +188,7 @@ def select_articles(
     max_items: int,
     min_score: float = 0.0,
     prefer_recency: bool = True,
+    max_per_source: int | None = None,
 ) -> list[Article]:
     """优先高分最新稿；控制来源/主题多样性；不足时再补满。"""
     if max_items <= 0 or not items:
@@ -227,7 +240,8 @@ def select_articles(
                 break
         return out
 
-    max_per_source = 2 if max_items >= 4 else 1
+    if max_per_source is None:
+        max_per_source = 2 if max_items >= 4 else 1
     max_per_theme = 2 if max_items >= 4 else 1
     # 行业资讯尽量带上英伟达源（若池子里有）
     guarantee_sources = ("nvidia_newsroom", "nvidia_physical_ai")
@@ -308,3 +322,42 @@ def select_articles(
                 break
 
     return selected[:max_items]
+
+
+def select_tech_sections(
+    items: list[Article],
+    *,
+    physical_ai_items: int = 5,
+    ue_items: int = 5,
+    min_score: float = 0.0,
+) -> list[Article]:
+    """技术情报拆成物理 AI / 虚幻引擎两栏，各自独立精选。"""
+    physical_pool: list[Article] = []
+    ue_pool: list[Article] = []
+    for article in items:
+        section = article_tech_section(article)
+        tagged = article.model_copy(update={"section": section})
+        if section == "ue":
+            ue_pool.append(tagged)
+        else:
+            physical_pool.append(tagged)
+
+    physical = select_articles(
+        physical_pool,
+        max_items=physical_ai_items,
+        min_score=min_score,
+        prefer_recency=True,
+    )
+    # UE 源少，放宽单源上限，尽量凑满 4～5 条
+    ue = select_articles(
+        ue_pool,
+        max_items=ue_items,
+        min_score=min_score,
+        prefer_recency=True,
+        max_per_source=3,
+    )
+    return [
+        a.model_copy(update={"section": "physical_ai"}) for a in physical
+    ] + [
+        a.model_copy(update={"section": "ue"}) for a in ue
+    ]

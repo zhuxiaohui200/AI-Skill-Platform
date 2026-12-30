@@ -61,6 +61,7 @@ def parse_feed_articles(
     source_name: str,
     source_home_url: str | None = None,
     limit: int = 20,
+    snippet_limit: int = 300,
 ) -> list[Article]:
     root = ET.fromstring(xml_text)
     items: list[Article] = []
@@ -79,7 +80,7 @@ def parse_feed_articles(
                     source_id=source_id,
                     source_name=source_name,
                     published_at=_parse_date(pub),
-                    snippet=_clean_snippet(desc),
+                    snippet=_clean_snippet(desc, limit=snippet_limit),
                     source_home_url=source_home_url,
                 )
             )
@@ -101,7 +102,11 @@ def parse_feed_articles(
         pub = entry.findtext("{http://www.w3.org/2005/Atom}published") or entry.findtext(
             "{http://www.w3.org/2005/Atom}updated"
         )
-        summary = entry.findtext("{http://www.w3.org/2005/Atom}summary") or ""
+        summary = (
+            entry.findtext("{http://www.w3.org/2005/Atom}summary")
+            or entry.findtext("{http://www.w3.org/2005/Atom}content")
+            or ""
+        )
         if title and link:
             items.append(
                 Article(
@@ -110,7 +115,7 @@ def parse_feed_articles(
                     source_id=source_id,
                     source_name=source_name,
                     published_at=_parse_date(pub),
-                    snippet=_clean_snippet(summary),
+                    snippet=_clean_snippet(summary, limit=snippet_limit),
                     source_home_url=source_home_url,
                 )
             )
@@ -128,6 +133,7 @@ def fetch_feed(
     source_name: str,
     source_home_url: str | None = None,
     limit: int = 20,
+    snippet_limit: int = 300,
 ) -> list[Article]:
     resp = http.get(url, headers=DEFAULT_HEADERS, follow_redirects=True, timeout=30.0)
     resp.raise_for_status()
@@ -137,4 +143,5 @@ def fetch_feed(
         source_name=source_name,
         source_home_url=source_home_url,
         limit=limit,
+        snippet_limit=snippet_limit,
     )

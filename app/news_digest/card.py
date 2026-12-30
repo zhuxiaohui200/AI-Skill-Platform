@@ -27,6 +27,7 @@ SOURCE_HOME_URLS: dict[str, str] = {
     "ue_80lv": "https://80.lv/",
     "ue_cgchannel": "https://www.cgchannel.com/",
     "ue_forums": "https://forums.unrealengine.com/",
+    "ue_official": "https://www.unrealengine.com/",
 }
 
 
@@ -58,28 +59,44 @@ def build_blue_header_card(payload: DigestPayload) -> dict:
         )
         elements.append({"tag": "hr"})
 
-    elements.append(
-        {
-            "tag": "markdown",
-            "content": f"**精选{channel_tag}** · 共 {len(payload.items)} 条",
-        }
-    )
+    def _append_items(items: list[Article], *, heading: str) -> None:
+        if not items:
+            return
+        elements.append({"tag": "markdown", "content": heading})
+        for idx, item in enumerate(items, start=1):
+            snippet = (item.snippet or "").strip() or "（暂无摘要，点击原文查看）"
+            topic_line = ""
+            if item.topics:
+                topic_line = "标签：" + " · ".join(item.topics[:4]) + "\n"
+            block = "\n".join(
+                [
+                    f"**{idx}. [{item.title}]({item.url})**",
+                    _source_line(item),
+                    f"{topic_line}> {snippet}",
+                ]
+            )
+            elements.append({"tag": "markdown", "content": block})
+            if idx < len(items):
+                elements.append({"tag": "hr"})
 
-    for idx, item in enumerate(payload.items, start=1):
-        snippet = (item.snippet or "").strip() or "（暂无摘要，点击原文查看）"
-        topic_line = ""
-        if item.topics:
-            topic_line = "标签：" + " · ".join(item.topics[:4]) + "\n"
-        block = "\n".join(
-            [
-                f"**{idx}. [{item.title}]({item.url})**",
-                _source_line(item),
-                f"{topic_line}> {snippet}",
-            ]
+    if payload.channel == "tech":
+        physical = [a for a in payload.items if a.section != "ue"]
+        ue_items = [a for a in payload.items if a.section == "ue"]
+        _append_items(
+            physical,
+            heading=f"**物理 AI** · 共 {len(physical)} 条",
         )
-        elements.append({"tag": "markdown", "content": block})
-        if idx < len(payload.items):
+        if physical and ue_items:
             elements.append({"tag": "hr"})
+        _append_items(
+            ue_items,
+            heading=f"**虚幻引擎 UE** · 共 {len(ue_items)} 条",
+        )
+    else:
+        _append_items(
+            payload.items,
+            heading=f"**精选{channel_tag}** · 共 {len(payload.items)} 条",
+        )
 
     elements.append(
         {

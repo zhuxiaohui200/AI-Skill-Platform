@@ -12,6 +12,39 @@ from app.news_digest.models import Article
 
 logger = logging.getLogger(__name__)
 
+_MIN_SUMMARY_CJK = 48
+_FALLBACK_MARK = "相关进展，详见原文"
+
+
+def _flatten_content(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw.strip()
+    if isinstance(raw, list):
+        parts: list[str] = []
+        for item in raw:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                parts.append(str(item.get("text") or item.get("content") or ""))
+        return "".join(parts).strip()
+    if isinstance(raw, dict):
+        return str(raw.get("text") or raw.get("content") or "").strip()
+    return str(raw).strip()
+
+
+def _message_answer(msg: dict[str, Any]) -> str:
+    text = _flatten_content(msg.get("content"))
+    if text and text.lower() != "none":
+        return text
+    # 少数网关把最终答案放在 reasoning 里
+    for key in ("reasoning", "reasoning_content"):
+        alt = _flatten_content(msg.get(key))
+        if alt and _cjk_ratio(alt) >= 0.12:
+            return alt
+    return ""
+
 
 def _chat_completion(
     *,
@@ -21,29 +54,37 @@ def _chat_completion(
     prompt: str,
     http: httpx.Client,
     temperature: float = 0.3,
-    retries: int = 3,
+    retries: int = 4,
 ) -> str:
     url = base_url.rstrip("/") + "/chat/completions"
     last_exc: Exception | None = None
+    # 推理参数偶发导致 content 为空；失败后换一种请求体再试
+    payload_variants: list[dict[str, Any]] = [
+        {"reasoning": {"exclude": True, "effort": "none"}},
+        {},
+        {"reasoning": {"exclude": False}},
+        {},
+    ]
     for attempt in range(1, retries + 1):
         try:
+            body: dict[str, Any] = {
+                "model": model,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": "直接用中文给出最终答案，不要输出思考过程、步骤说明或英文解释。",
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                "temperature": temperature,
+                # 推理模型会先写 thinking；默认上限过小会导致 content 为空
+                "max_tokens": 4096,
+            }
+            body.update(payload_variants[(attempt - 1) % len(payload_variants)])
             resp = http.post(
                 url,
                 headers={"Authorization": f"Bearer {api_key}"},
-                json={
-                    "model": model,
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": "直接用中文给出最终答案，不要输出思考过程、步骤说明或英文解释。",
-                        },
-                        {"role": "user", "content": prompt},
-                    ],
-                    "temperature": temperature,
-                    # 推理模型会先写 thinking；默认上限过小会导致 content 为空
-                    "max_tokens": 4096,
-                    "reasoning": {"exclude": True, "effort": "none"},
-                },
+                json=body,
             )
             if resp.status_code in {429, 500, 502, 503, 504}:
                 raise httpx.HTTPStatusError(
@@ -59,13 +100,7 @@ def _chat_completion(
             if not choices:
                 raise RuntimeError(f"no choices in response: {str(data)[:200]}")
             msg = choices[0].get("message") or {}
-            raw = msg.get("content")
-            text = ("" if raw is None else str(raw)).strip()
-            if not text or text.lower() == "none":
-                # 少数网关把最终答案放在 reasoning 里
-                reasoning = str(msg.get("reasoning") or "").strip()
-                if reasoning and _cjk_ratio(reasoning) >= 0.12:
-                    text = reasoning
+            text = _message_answer(msg)
             if not text or text.lower() == "none":
                 raise RuntimeError("empty model content")
             return text
@@ -73,7 +108,8 @@ def _chat_completion(
             last_exc = exc
             logger.warning("LLM attempt %s/%s failed: %s", attempt, retries, exc)
             if attempt < retries:
-                time.sleep(1.5 * attempt)
+                wait = 4.0 * attempt if "429" in str(exc) else 1.5 * attempt
+                time.sleep(wait)
     assert last_exc is not None
     raise last_exc
 
@@ -102,15 +138,16 @@ def generate_insight(
         if channel == "tech":
             prompt = (
                 "你是 Physical AI 技术情报编辑。根据下列技术/研究资讯，"
-                "用中文写一段「今日技术看点」（80～140 字），侧重世界模型、VLA、仿真训练、"
-                "数字孪生、虚幻引擎（UE5）、开源与论文突破。不要编造条目中未出现的公司名或数字。\n\n"
+                "用中文写一段「今日技术看点」（120～200 字），分别点到物理 AI 与虚幻引擎两栏里的进展，"
+                "侧重世界模型、VLA、仿真训练、数字孪生、虚幻引擎（UE5）、开源与论文突破。"
+                "不要编造条目中未出现的公司名或数字，不要夹杂英文单词。\n\n"
                 + "\n".join(lines)
             )
         else:
             prompt = (
                 "你是 Physical AI 行业分析助手。根据下列行业资讯，"
-                "用中文写一段「今日资讯看点」（60～120 字），侧重融资、产品、商业化与产业趋势。"
-                "不要编造条目中未出现的公司名或数字。\n\n"
+                "用中文写一段「今日资讯看点」（100～180 字），侧重融资、产品、商业化与产业趋势。"
+                "不要编造条目中未出现的公司名或数字，不要夹杂英文单词。\n\n"
                 + "\n".join(lines)
             )
         return _chat_completion(
@@ -136,7 +173,7 @@ def build_insight(
     channel: str = "news",
 ) -> str | None:
     try:
-        return generate_insight(
+        text = generate_insight(
             items,
             base_url=base_url,
             api_key=api_key,
@@ -144,9 +181,18 @@ def build_insight(
             http=http,
             channel=channel,
         )
+        return _cleanup_insight(text)
     except Exception:
         logger.exception("insight generation failed")
         return None
+
+
+def _cleanup_insight(text: str) -> str:
+    cleaned = (text or "").strip()
+    cleaned = re.sub(r"^今日[\u4e00-\u9fff]{0,8}看点[:：]\s*", "", cleaned)
+    # 去掉模型偶发夹带的英文收尾
+    cleaned = re.sub(r"[，,;；]?\s*overall[，,：:].*$", "", cleaned, flags=re.I).strip()
+    return cleaned
 
 
 def _extract_json_array(text: str) -> list[Any]:
@@ -185,13 +231,15 @@ def _cjk_ratio(text: str) -> float:
 
 
 def _needs_chinese_snippet(article: Article) -> bool:
-    """缺失、截断或主要为英文的摘要都需要 AI 转成中文。"""
+    """缺失、截断、过短或主要为英文的摘要都需要 AI 转成中文。"""
     current = (article.snippet or "").strip()
     if not current:
         return True
     if _looks_truncated(current):
         return True
     if _cjk_ratio(current) < 0.12:
+        return True
+    if _cjk_count(current) < _MIN_SUMMARY_CJK:
         return True
     return False
 
@@ -226,9 +274,9 @@ def generate_snippets(
             )
         else:
             prompt = (
-                "为下列每条资讯写一句完整中文摘要（约 40～100 字），便于在群消息里快速预览。"
-                "若标题为英文请翻译后概括。只根据标题合理概括，不要编造具体融资额/日期等精确数字，"
-                "句末不要省略号。只返回 JSON 字符串数组，长度与条目数一致，不要其它说明。\n\n"
+                "为下列每条资讯写一段完整中文摘要（120～220 字，3～4 句），便于在群消息里阅读。"
+                "若标题为英文请翻译后概括。只根据标题和已有摘要合理概括，不要编造具体融资额/日期等精确数字，"
+                "不要写成一句话，句末不要省略号。只返回 JSON 字符串数组，长度与条目数一致，不要其它说明。\n\n"
                 + numbered
             )
         content = _chat_completion(
@@ -247,14 +295,34 @@ def generate_snippets(
             client.close()
 
 
+def _cjk_count(text: str) -> int:
+    return sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+
+
+def _usable_chinese_summary(text: str) -> bool:
+    s = (text or "").strip()
+    if not s or _FALLBACK_MARK in s:
+        return False
+    if _looks_truncated(s):
+        return False
+    if _cjk_ratio(s) < 0.25:
+        return False
+    return _cjk_count(s) >= _MIN_SUMMARY_CJK
+
+
 def _normalize_ai_read(text: str) -> str:
     text = text.strip()
     if not text or text.lower() == "none":
         raise ValueError("empty ai read text")
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:\w+)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text).strip()
     if not text.startswith("AI阅读"):
         text = f"AI阅读：{text}"
     text = re.sub(r"(…|\.{2,}|……)\s*$", "", text).rstrip("，,;；") + "。"
     text = re.sub(r"。{2,}$", "。", text)
+    if not _usable_chinese_summary(text):
+        raise ValueError(f"ai read too short or not Chinese: {text[:80]}")
     return text
 
 
@@ -273,10 +341,11 @@ def summarize_article_body(
     client = http or httpx.Client(timeout=timeout)
     try:
         prompt = (
-            "你是资讯编辑。请阅读下列文章正文，用中文写一段「智能阅读总结」（80～160 字）。"
+            "你是资讯编辑。请阅读下列文章正文，用中文写一段「智能阅读总结」（140～240 字，3～5 句）。"
             "若正文为英文或其它语言，请先理解再翻译为中文总结。"
-            "概括核心事实、进展意义与行业影响。只依据正文，不要编造正文未出现的公司名、数字或结论。"
-            "总结必须完整收尾，句末不要使用省略号。\n\n"
+            "按顺序写清：发生了什么、关键细节（公司/产品/数据仅限正文出现的）、对 Physical AI 或产业的意义。"
+            "只依据正文，不要编造正文未出现的公司名、数字或结论。"
+            "不要写成一句话，总结必须完整收尾，句末不要使用省略号。\n\n"
             f"标题：{title}\n来源：{source_name}\n\n正文：\n{body[:3500]}"
         )
         text = _chat_completion(
@@ -306,8 +375,9 @@ def translate_snippet_to_chinese(
     try:
         prompt = (
             "你是资讯编辑。下列条目为英文或其它非中文资讯，请根据标题与摘要片段，"
-            "写一段中文「AI阅读」总结（80～160 字），准确翻译并概括核心信息。"
-            "不要编造未出现的数字或公司名，句末不要使用省略号。\n\n"
+            "写一段中文「AI阅读」总结（140～240 字，3～5 句），准确翻译并概括核心信息。"
+            "按顺序写清：发生了什么、关键细节、对 Physical AI 或产业的意义。"
+            "不要编造未出现的数字或公司名，不要写成一句话，句末不要使用省略号。\n\n"
             f"标题：{article.title}\n来源：{article.source_name}\n"
             f"摘要片段：{(article.snippet or '').strip() or '（无）'}"
         )
@@ -325,10 +395,15 @@ def translate_snippet_to_chinese(
 
 
 def _fallback_snippet(article: Article) -> str:
+    original = (article.snippet or "").strip()
+    if original and _cjk_ratio(original) >= 0.12:
+        cleaned = re.sub(r"(…|\.{2,}|……)\s*$", "", original).rstrip("，,;；")
+        if cleaned:
+            if not cleaned.endswith(("。", "！", "？", ".", "!", "?")):
+                cleaned += "。"
+            return cleaned
     title = article.title.strip()
-    if len(title) <= 36:
-        return f"「{title}」相关进展，详见原文。"
-    return f"「{title[:34]}…」相关进展，详见原文。"
+    return f"《{title}》已发布相关进展，请打开原文查看完整内容。"
 
 
 def _ai_read_one(
@@ -391,8 +466,22 @@ def enrich_snippets(
                 logger.warning("snippet[%s] skip AI (%s): no LLM credentials", i + 1, reason)
                 continue
 
-            # 英文摘要优先直接翻译，避免长正文把推理模型额度耗尽
-            if current and reason == "english":
+            # 优先读正文做完整中文总结，避免只翻译 RSS 短摘录导致摘要变短
+            text, how = _ai_read_one(
+                article,
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                http=client,
+            )
+            if text and _usable_chinese_summary(text):
+                logger.info("snippet[%s] %s via %s", i + 1, reason, how)
+                result[i] = article.model_copy(update={"snippet": text})
+                continue
+
+            logger.warning("snippet[%s] AI read failed (%s): %s", i + 1, reason, how)
+
+            if current:
                 try:
                     text3 = translate_snippet_to_chinese(
                         article,
@@ -401,26 +490,12 @@ def enrich_snippets(
                         model=model,
                         http=client,
                     )
-                    if text3:
+                    if text3 and _usable_chinese_summary(text3):
                         result[i] = article.model_copy(update={"snippet": text3})
                         logger.info("snippet[%s] translated via snippet_llm", i + 1)
                         continue
                 except Exception:
                     logger.exception("snippet[%s] snippet translate failed", i + 1)
-
-            text, how = _ai_read_one(
-                article,
-                base_url=base_url,
-                api_key=api_key,
-                model=model,
-                http=client,
-            )
-            if text:
-                logger.info("snippet[%s] %s via %s", i + 1, reason, how)
-                result[i] = article.model_copy(update={"snippet": text})
-                continue
-
-            logger.warning("snippet[%s] AI read failed (%s): %s", i + 1, reason, how)
 
             try:
                 snippets = generate_snippets(
@@ -433,20 +508,29 @@ def enrich_snippets(
                 )
                 text2 = (snippets[0] if snippets else "").strip()
                 if text2:
-                    result[i] = article.model_copy(update={"snippet": _normalize_ai_read(text2)})
+                    normalized = _normalize_ai_read(text2)
+                    result[i] = article.model_copy(update={"snippet": normalized})
                     logger.info("snippet[%s] filled via title_llm", i + 1)
                     continue
             except Exception:
                 logger.exception("snippet[%s] title_llm failed", i + 1)
 
+        originals = {(a.url, a.title): (a.snippet or "").strip() for a in items}
         filled: list[Article] = []
         for idx, article in enumerate(result, start=1):
             text = (article.snippet or "").strip()
-            if not text:
+            original = originals.get((article.url, article.title), "")
+            if _usable_chinese_summary(text):
+                filled.append(article.model_copy(update={"snippet": text}))
+                continue
+            if original and _cjk_ratio(original) >= 0.12 and _cjk_count(original) >= 20:
+                text = original
+                logger.warning("snippet[%s] kept original Chinese summary after AI miss", idx)
+            elif not text:
                 text = _fallback_snippet(article)
                 logger.warning("snippet[%s] using fallback placeholder", idx)
             elif _cjk_ratio(text) < 0.12:
-                # LLM 失败时不要把英文原文推到群里
+                # LLM 失败时不要把英文原文推到群里，但保留标题全文，避免只剩一句占位
                 text = _fallback_snippet(article)
                 logger.warning("snippet[%s] English snippet replaced with Chinese fallback", idx)
             elif _looks_truncated(text):

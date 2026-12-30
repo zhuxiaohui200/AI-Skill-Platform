@@ -104,16 +104,23 @@ sources:
     name: Unreal Engine 官方社区
     enabled: true
     channel: tech
+  - id: ue_official
+    name: Unreal Engine 官方资讯
+    enabled: true
+    channel: tech
 
 digest:
   max_items: 8
   lookback_hours: 168
   # 行业资讯：0=历史文章也进池，优先最新，不够再补未推过的旧稿
   news_lookback_hours: 0
-  tech_lookback_hours: 168
+  tech_lookback_hours: 720
   skip_if_empty: true
   card_style: blue_header
   # 关键词+来源可信度评分下限（见 keywords.py）
   min_score: 40
   # 同一飞书群内已成功推送的文章，N 小时内不再推（默认 7 天；dry-run 不写入）
   suppress_hours: 168
+  # 技术情报分两栏：物理 AI / 虚幻引擎，各自精选条数
+  tech_physical_ai_items: 5
+  tech_ue_items: 5

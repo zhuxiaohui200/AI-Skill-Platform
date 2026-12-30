@@ -78,13 +78,14 @@ curl -s -X POST http://127.0.0.1:8000/v1/execute \
 4. 正式推送去掉 `--dry-run`；定时需 `NEWS_DIGEST_ENABLED=true` 后启动 uvicorn
 5. **同一飞书群**内已成功推送的文章默认 **7 天内不再推**（URL 或近似标题，按 `chat_id` 隔离）；记录在 `.news_digest_sent.json`，`dry-run` 不写入。窗口可改 `digest.suppress_hours`
 6. **行业资讯**优先最新高分稿，不够 8 条用未推过的历史相关稿补满。`news_lookback_hours: 0` 表示不按发布时间截断。飞书**发送成功后**才写入 `.news_digest_sent.json`
+7. **技术情报**同一张卡片分两栏：物理 AI、虚幻引擎 UE。条数分别由 `digest.tech_physical_ai_items` / `digest.tech_ue_items` 控制，默认各 5 条；某一栏稿源不足时按实际条数展示。
 
 ### 当前可爬来源
 
 | 频道 | 来源 |
 |---|---|
 | 行业资讯 | 至顶网、ZAKER、量子位、TechCrunch AI、NVIDIA Newsroom、IEEE Spectrum（Robotics/AI）、Robotics Tomorrow、New Atlas、Wired / The Verge / MIT TR / Ars / BBC 等国外 RSS（关键词筛选 + 中文摘要） |
-| 技术情报 | 英伟达中文博客 + Physical AI RSS、NVIDIA Newsroom、IEEE Spectrum Robotics、arXiv、Hugging Face Blog |
+| 技术情报 | 分两栏推送：物理 AI（NVIDIA、IEEE Robotics、arXiv、Hugging Face、量子位等，默认 5 条）+ 虚幻引擎 UE（官方资讯、80 Level、CG Channel、官方社区，默认 5 条） |
 
 已下线不可爬源：高工机器人（503）、机器之心（反爬）、36氪搜索页、The Robot Report / RBR（403）。
 

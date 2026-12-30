@@ -14,7 +14,12 @@ from app.news_digest.collectors import collect_all
 from app.news_digest.feishu import FeishuClient
 from app.news_digest.llm import build_insight, enrich_snippets
 from app.news_digest.models import Article, DigestPayload, NewsDigestSettings, PushConfig
-from app.news_digest.pipeline import dedupe_articles, filter_by_lookback, select_articles
+from app.news_digest.pipeline import (
+    dedupe_articles,
+    filter_by_lookback,
+    select_articles,
+    select_tech_sections,
+)
 from app.news_digest.sent_store import filter_recently_sent, load_sent, record_sent
 
 logger = logging.getLogger(__name__)
@@ -117,19 +122,36 @@ def run_digest(
                 hours=settings.digest.suppress_hours,
                 chat_id=chat_id,
             )
-            selected = select_articles(
-                pool,
-                max_items=settings.digest.max_items,
-                min_score=settings.digest.min_score,
-                prefer_recency=True,
-            )
+            if push.channel == "tech":
+                selected = select_tech_sections(
+                    pool,
+                    physical_ai_items=settings.digest.tech_physical_ai_items,
+                    ue_items=settings.digest.tech_ue_items,
+                    min_score=settings.digest.min_score,
+                )
+                want = (
+                    settings.digest.tech_physical_ai_items
+                    + settings.digest.tech_ue_items
+                )
+            else:
+                selected = select_articles(
+                    pool,
+                    max_items=settings.digest.max_items,
+                    min_score=settings.digest.min_score,
+                    prefer_recency=True,
+                )
+                want = settings.digest.max_items
             logger.info(
-                "channel=%s chat=%s pool=%s selected=%s/%s",
+                "channel=%s chat=%s pool=%s selected=%s/%s sections=%s",
                 push.channel,
                 (chat_id or "")[:12] or "-",
                 len(pool),
                 len(selected),
-                settings.digest.max_items,
+                want,
+                {
+                    "physical_ai": sum(1 for a in selected if a.section == "physical_ai"),
+                    "ue": sum(1 for a in selected if a.section == "ue"),
+                },
             )
             return selected
 

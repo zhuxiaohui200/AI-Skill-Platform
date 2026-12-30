@@ -29,12 +29,21 @@ SOURCE_RELIABILITY: dict[str, float] = {
     "ue_80lv": 0.9,
     "ue_cgchannel": 0.9,
     "ue_forums": 0.85,
+    "ue_official": 1.0,
 }
 
 # 整站/栏目本身就是 Physical AI，不依赖标题关键词过滤
 # value = 重要性分数下限（确保进入精选优先档）
 DEDICATED_PHYSICAL_AI_SOURCES: dict[str, float] = {
     "zhiding_physical_ai": 55.0,
+}
+
+# UE 技术源：标题已由采集器筛过，给分数下限以免被 min_score 挤掉
+DEDICATED_UE_SOURCES: dict[str, float] = {
+    "ue_80lv": 50.0,
+    "ue_cgchannel": 50.0,
+    "ue_forums": 50.0,
+    "ue_official": 55.0,
 }
 
 # 分类标签（飞书卡片展示用）
@@ -84,6 +93,8 @@ def matched_topics(title: str, source_id: str | None = None) -> list[str]:
             out.append(label)
     if source_id in DEDICATED_PHYSICAL_AI_SOURCES and "Physical AI" not in out:
         out.insert(0, "Physical AI")
+    if source_id in DEDICATED_UE_SOURCES and "虚幻引擎" not in out:
+        out.insert(0, "虚幻引擎")
     return out
 
 
@@ -98,4 +109,6 @@ def score_article(title: str, source_id: str, *, keywords_path: Path | None = No
             score += weight
     if source_id in DEDICATED_PHYSICAL_AI_SOURCES:
         score = max(score, DEDICATED_PHYSICAL_AI_SOURCES[source_id])
+    if source_id in DEDICATED_UE_SOURCES:
+        score = max(score, DEDICATED_UE_SOURCES[source_id])
     return float(min(100.0, round(score, 1)))
